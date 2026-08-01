@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>BTC/USDT · 4H Z-Score Dashboard</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.4/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg: #14171c;
+    --panel: #181c22;
+    --border: #262b33;
+    --grid: #262b33;
+    --axis: #7a8290;
+    --text: #e5e8ec;
+    --muted: #8b93a1;
+    --price: #e8823c;
+    --z1: #4fa8e8;
+    --z2: #7fd88f;
+    --pos: #c65b4a;
+    --neg: #3f7fb0;
+    --green: #5fbf6f;
+    --red: #d9705f;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif;
+    padding: 20px 16px 40px;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 2px;
+  }
+  h1 { font-size: 18px; font-weight: 600; margin: 0; letter-spacing: -0.01em; }
+  .price-tag {
+    font-family: 'SFMono-Regular', Consolas, 'JetBrains Mono', monospace;
+    font-size: 13px;
+  }
+  .price-tag .pct { color: var(--muted); font-size: 11px; }
+  .subtitle { font-size: 11px; color: var(--muted); margin-bottom: 16px; }
+  .status { font-size: 11px; color: var(--muted); margin-bottom: 16px; display: flex; gap: 6px; align-items: center; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); display: inline-block; }
+  .dot.stale { background: #c9a227; }
+  .dot.error { background: var(--red); }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px 8px 10px;
+    margin-bottom: 6px;
+  }
+  .panel-title {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    padding: 0 12px 8px;
+  }
+  canvas { width: 100% !important; }
+  .loading, .error-msg {
+    text-align: center;
+    padding: 60px 20px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <h1>BTC/USDT · 4H</h1>
+      <div class="price-tag" id="priceTag">—</div>
+    </div>
+    <div class="subtitle" id="rangeLabel">Rolling Return Z-Score &amp; Order Book Depth Z-Score</div>
+    <div class="status"><span class="dot" id="statusDot"></span><span id="statusText">Loading…</span></div>
+
+    <div id="content" style="display:none;">
+      <div class="panel">
+        <div class="panel-title" style="color: var(--muted);">BTC PRICE (USD)</div>
+        <canvas id="priceChart" height="90"></canvas>
+      </div>
+      <div class="panel">
+        <div class="panel-title" style="color: var(--z1);">ROLLING RETURN Z-SCORE</div>
+        <canvas id="z1Chart" height="55"></canvas>
+      </div>
+      <div class="panel">
+        <div class="panel-title" style="color: var(--z2);">ORDER BOOK DEPTH Z-SCORE</div>
+        <canvas id="z2Chart" height="55"></canvas>
+      </div>
+    </div>
+
+    <div class="loading" id="loadingMsg">Loading data…</div>
+  </div>
+
+<script>
+const DATA_URL = "https://raw.githubusercontent.com/yourusername/btc-zscore-dashboard/main/data.json";
+const REFRESH_MS = 5 * 60 * 1000; // re-fetch every 5 min
+
+let charts = { price: null, z1: null, z2: null };
+
+function fmtLabel(iso) {
+  const d = new Date(iso);
+  return `${d.getUTCMonth() + 1}/${d.getUTCDate()} ${String(d.getUTCHours()).padStart(2, "0")}:00`;
+}
+
+function crosshairPlugin() {
+  return {
+    id: "crosshair",
+    afterDatasetsDraw(chart) {
+      const active = chart.getActiveElements();
+      if (!active || !active.length) return;
+      const x = active[0].element.x;
+      const { top, bottom } = chart.chartArea;
+      const ctx = chart.ctx;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(x, top);
+      ctx.lineTo(x, bottom);
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = "#454c58";
+      ctx.setLineDash([3, 3]);
+      ctx.stroke();
+      ctx.restore();
+    },
+  };
+}
+
+function baseOptions(extra) {
+  return Object.assign({
+    responsive: true,
+    interaction: { mode: "index", intersect: false, axis: "x" },
+    plugins: {
+      legend: { display: false },
+      tooltip: {
+        backgroundColor: "#1e232b",
+        borderColor: "#333a44",
+        borderWidth: 1,
+        titleColor: "#8b93a1",
+        titleFont: { size: 11, family: "monospace" },
+        bodyFont: { size: 12, family: "monospace" },
+        padding: 10,
+        displayColors: false,
+      },
+    },
+    scales: {
+      x: {
+        grid: { color: "#262b33", drawTicks: false },
+        ticks: { color: "#7a8290", font: { size: 10 }, maxRotation: 0, autoSkip: true, maxTicksLimit: 9 },
+        border: { color: "#262b33" },
+      },
+      y: {
+        grid: { color: "#262b33", drawTicks: false },
+        ticks: { color: "#7a8290", font: { size: 10 } },
+        border: { display: false },
+      },
+    },
+  }, extra || {});
+}
+
+function renderPriceChart(labels, prices) {
+  const ctx = document.getElementById("priceChart").getContext("2d");
+  const min = Math.min(...prices), max = Math.max(...prices);
+  const pad = (max - min) * 0.08;
+
+  const gradient = ctx.createLinearGradient(0, 0, 0, 260);
+  gradient.addColorStop(0, "rgba(232,130,60,0.28)");
+  gradient.addColorStop(1, "rgba(232,130,60,0)");
+
+  if (charts.price) charts.price.destroy();
+  charts.price = new Chart(ctx, {
+    type: "line",
+    data: {
+      labels,
+      datasets: [{
+        label: "BTC",
+        data: prices,
+        borderColor: "#e8823c",
+        backgroundColor: gradient,
+        fill: true,
+        borderWidth: 1.75,
+        pointRadius: 0,
+        pointHoverRadius: 3.5,
+        tension: 0.25,
+      }],
+    },
+    options: baseOptions({
+      scales: {
+        x: baseOptions().scales.x,
+        y: Object.assign({}, baseOptions().scales.y, {
+          min: min - pad,
+          max: max + pad,
+          ticks: { color: "#7a8290", font: { size: 10 }, callback: (v) => (v / 1000).toFixed(0) + "k" },
+        }),
+      },
+      plugins: Object.assign({}, baseOptions().plugins, {
+        tooltip: Object.assign({}, baseOptions().plugins.tooltip, {
+          callbacks: {
+            label: (item) => `BTC: $${item.parsed.y.toLocaleString(undefined, { maximumFractionDigits: 0 })}`,
+          },
+        }),
+      }),
+    }),
+    plugins: [crosshairPlugin()],
+  });
+}
+
+function renderZChart(canvasId, labels, values, label, color, domain) {
+  const ctx = document.getElementById(canvasId).getContext("2d");
+  if (charts[canvasId]) charts[canvasId].destroy();
+
+  const thresholdLine = (val, lineColor) => ({
+    type: "line",
+    label: "threshold",
+    data: labels.map(() => val),
+    borderColor: lineColor,
+    borderWidth: 1,
+    borderDash: [4, 4],
+    pointRadius: 0,
+    fill: false,
+  });
+
+  const zeroLine = {
+    type: "line",
+    label: "zero",
+    data: labels.map(() => 0),
+    borderColor: "#454c58",
+    borderWidth: 1,
+    pointRadius: 0,
+    fill: false,
+  };
+
+  charts[canvasId] = new Chart(ctx, {
+    type: "line",
+    data: {
+      labels,
+      datasets: [
+        zeroLine,
+        thresholdLine(1, "#c65b4a"),
+        thresholdLine(-1, "#3f7fb0"),
+        {
+          label,
+          data: values,
+          borderColor: color,
+          borderWidth: 1.5,
+          pointRadius: 0,
+          pointHoverRadius: 3.5,
+          tension: 0.25,
+          fill: false,
+        },
+      ],
+    },
+    options: baseOptions({
+      scales: {
+        x: baseOptions().scales.x,
+        y: Object.assign({}, baseOptions().scales.y, { min: domain[0], max: domain[1] }),
+      },
+      plugins: Object.assign({}, baseOptions().plugins, {
+        tooltip: Object.assign({}, baseOptions().plugins.tooltip, {
+          filter: (item) => item.dataset.label === label,
+          callbacks: {
+            label: (item) => `${label}: ${item.parsed.y.toFixed(3)}`,
+          },
+        }),
+      }),
+    }),
+    plugins: [crosshairPlugin()],
+  });
+}
+
+function syncCrosshair() {
+  const all = [charts.price, charts.z1, charts.z2].filter(Boolean);
+  all.forEach((chart) => {
+    chart.canvas.addEventListener("mousemove", (evt) => {
+      const points = chart.getElementsAtEventForMode(evt, "index", { intersect: false }, true);
+      if (!points.length) return;
+      const idx = points[0].index;
+      all.forEach((c) => {
+        c.setActiveElements([{ datasetIndex: c === charts.price ? 0 : c.data.datasets.length - 1, index: idx }]);
+        c.update("none");
+      });
+    });
+    chart.canvas.addEventListener("mouseleave", () => {
+      all.forEach((c) => {
+        c.setActiveElements([]);
+        c.update("none");
+      });
+    });
+  });
+}
+
+function setStatus(state, text) {
+  const dot = document.getElementById("statusDot");
+  const label = document.getElementById("statusText");
+  dot.className = "dot" + (state === "ok" ? "" : state === "stale" ? " stale" : " error");
+  label.textContent = text;
+}
+
+async function loadAndRender() {
+  try {
+    const res = await fetch(DATA_URL + "?t=" + Date.now(), { cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const rows = await res.json();
+    if (!Array.isArray(rows) || rows.length === 0) throw new Error("empty data.json");
+
+    const last180 = rows.slice(-180);
+    const labels = last180.map((r) => fmtLabel(r.time));
+    const prices = last180.map((r) => r.btcClose);
+    const z1 = last180.map((r) => r.rollingReturnZScore);
+    const z2 = last180.map((r) => r.orderBookDepthZScore);
+
+    renderPriceChart(labels, prices);
+    renderZChart("z1Chart", labels, z1, "Rolling Return Z", "#4fa8e8", [-2.5, 2.5]);
+    renderZChart("z2Chart", labels, z2, "Order Book Depth Z", "#7fd88f", [-2, 3]);
+    syncCrosshair();
+
+    document.getElementById("loadingMsg").style.display = "none";
+    document.getElementById("content").style.display = "block";
+
+    const first = last180[0], lastRow = last180[last180.length - 1];
+    const pct = ((lastRow.btcClose - first.btcClose) / first.btcClose) * 100;
+    const priceTag = document.getElementById("priceTag");
+    priceTag.innerHTML = `$${lastRow.btcClose.toLocaleString()} <span class="pct" style="color:${pct >= 0 ? "#5fbf6f" : "#d9705f"}">(${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%)</span>`;
+
+    const d1 = new Date(first.time), d2 = new Date(lastRow.time);
+    document.getElementById("rangeLabel").textContent =
+      `${d1.toLocaleDateString(undefined, { month: "short", day: "numeric" })} – ${d2.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })} · Rolling Return Z-Score & Order Book Depth Z-Score`;
+
+    const ageMs = Date.now() - d2.getTime();
+    const ageHrs = ageMs / 3600000;
+    if (ageHrs > 5) {
+      setStatus("stale", `Last update ${d2.toISOString().slice(0, 16).replace("T", " ")} UTC (${ageHrs.toFixed(1)}h ago — may be stale)`);
+    } else {
+      setStatus("ok", `Last update ${d2.toISOString().slice(0, 16).replace("T", " ")} UTC`);
+    }
+  } catch (err) {
+    console.error(err);
+    setStatus("error", "Failed to load data.json — " + err.message);
+    document.getElementById("loadingMsg").textContent = "Couldn't load data. Check that data.json exists and DATA_URL is correct.";
+  }
+}
+
+loadAndRender();
+setInterval(loadAndRender, REFRESH_MS);
+</script>
+</body>
+</html>
